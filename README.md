@@ -7,28 +7,40 @@ monitor activity, and trigger intervention protocols.
 
 ## Features
 
-- React dashboard with field activity, stability trends, observation logs, and
-  intervention protocols.
+- React dashboard with field activity, stability trends, observation logs,
+  intervention protocols, device/session monitoring, and a calendar view.
 - Express backend with SQLite persistence (`better-sqlite3`), REST API, and
   Server-Sent Events streams for live updates.
 - Device pairing via QR code, device registration, and session tracking.
-- Rate limiting on abuse-sensitive endpoints (pairing, batch ingest).
-- Graceful shutdown on SIGTERM/SIGINT.
-- YOLOv8 integration from a Flutter mobile client that captures and
+- Rate limiting on abuse-sensitive endpoints: `/api/pair` (30 requests/min)
+  and `/api/scans/batch` (60 requests/min) per IP.
+- Graceful shutdown on SIGTERM/SIGINT, with a 10-second forced-exit fallback.
+- YOLOv8 integration from the Flutter mobile client that captures and
   classifies mangrove scans in the field.
 
 ## System Architecture
 
-Flutter Mobile App          Web Dashboard (this repo)+---------------------+     +----------------------------+| Camera capture      |     | React + Vite SPA           || YOLOv8 inference    | --> | (Dashboard, Logs, Calendar)|| Stability scoring   |     +----------------------------++----------+----------+                 ^|                            | GET /api/scans|  POST /api/scans           | GET /api/scans/events (SSE)v                            ||  POST /api/devices         | GET /api/devices|  POST /api/sessions        | GET /api/sessions|  POST /api/scans/batch     | GET /api/devices/events|  GET  /api/pair/qr         | GET /api/sessions/events|  POST /api/pair/confirm    | GET /api/pair/status|  POST /api/pair/unpair     | GET /api/health+----------------------------------------------+| Express server (server.js)                   || - SQLite persistence in DATA_DIRECTORY       || - REST endpoints + SSE streams               || - Rate limiting + graceful shutdown          |+----------------------------------------------+
+```text
+Flutter app (mangroveguardapp)                 Express dashboard (this repo)
+┌──────────────────────────────┐  HTTPS/JSON   ┌────────────────────────────────┐
+│ Camera capture / QR pairing  │ ─────────────► │ Express API (server.js)        │
+│ YOLOv8 inference             │                │ SQLite (better-sqlite3)        │
+│ Stability classification     │                │ REST endpoints + SSE streams   │
+└──────────────┬───────────────┘                └──────────────┬─────────────────┘
+               │ local SQLite + sync queue                     │
+               └──── pending scans upload ─────────────────────┘
+```
+
 ### Components
 
-- **React frontend** (`src/`) — Vite + React 19.2.8 SPA with sections for the
-  stability index chart, field monitoring card, observation logs, and a
-  calendar view. Uses plain CSS (no UI framework) and Server-Sent Events for
-  live updates.
+- **React frontend** (`src/`) — Vite + React 19.2.8 SPA with Dashboard, Logs,
+  Calendar, Devices, and Sessions pages. Components include the header,
+  sidebar, stability chart, health score, and icon set. Uses plain CSS (no
+  UI framework) and Server-Sent Events for live updates.
 - **Express backend** (`server.js`) — REST API and live event streams backed
   by SQLite (`better-sqlite3`) under `DATA_DIRECTORY`. Serves the built
-  frontend in production (`dist/`).
+  frontend in production (`dist/`), exposes `/scan-images`, applies rate
+  limiting, and handles graceful shutdown.
 - **Flutter mobile client** (`mangroveguardapp/`) — separate repository.
   Captures photos in the field, runs YOLOv8 inference to assess mangrove
   stability, pairs via QR code, and POSTs results to the Express backend.
@@ -44,14 +56,17 @@ error envelopes) is in [`CONTRACT.md`](./CONTRACT.md).
 |---|---|---|
 | `GET` | `/api/scans` | List all recorded scans (newest first) |
 | `POST` | `/api/scans` | Record a single scan from the Flutter client |
-| `POST` | `/api/scans/batch` | Upload a batch of scans (max 50, 25 MB total) |
+| `POST` | `/api/scans/batch` | Upload a batch of scans (max 50, 25 MB total, 5 MB per scan) |
 | `GET` | `/api/scans/events` | SSE stream of scan updates |
+
+Batch ingest skips invalid entries rather than rejecting the whole request
+(the response is still `201`), and all valid inserts run in one transaction.
 
 ### Devices
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/api/devices` | List registered devices (`isPaired` boolean; token never exposed) |
+| `GET` | `/api/devices` | List registered devices (`isPaired` boolean; token never exposed; the `unknown` sentinel is excluded) |
 | `POST` | `/api/devices` | Register or update a device |
 | `GET` | `/api/devices/events` | SSE stream of device updates |
 
@@ -60,8 +75,8 @@ error envelopes) is in [`CONTRACT.md`](./CONTRACT.md).
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/api/sessions` | List all sessions (newest first) |
-| `POST` | `/api/sessions` | Create or ensure a session |
-| `POST` | `/api/sessions/:sessionId/end` | End a session (sets `endedAt`) |
+| `POST` | `/api/sessions` | Create or ensure a session (returns the session record) |
+| `POST` | `/api/sessions/:sessionId/end` | End a session (sets `endedAt`; `404` if missing or already ended) |
 | `GET` | `/api/sessions/events` | SSE stream of session updates |
 
 ### Pairing
@@ -73,6 +88,9 @@ error envelopes) is in [`CONTRACT.md`](./CONTRACT.md).
 | `POST` | `/api/pair/confirm` | Confirm pairing (stores SHA-256 hash of token) |
 | `POST` | `/api/pair/unpair` | Unpair a device |
 | `GET` | `/api/pair/status?token=` | Check pairing status (dashboard polls this) |
+
+Pairing tokens are raw UUIDs shown once in the QR payload, stored only as
+SHA-256 hashes, and purged when unused for 5 minutes.
 
 ### Health
 
@@ -92,15 +110,50 @@ error envelopes) is in [`CONTRACT.md`](./CONTRACT.md).
 ```bash
 npm install
 npm run dev          # Vite dev server on http://localhost:5173
-The dev server proxies API calls to the Express backend. In another terminalstart the backend:Bashnpm start            # Express on http://localhost:8080
-Environment VariablesVariableDefaultDescriptionPORT8080Express server portDATA_DIRECTORY<root>/dataDirectory for SQLite DB and scan imagesPUBLIC_BASE_URL(derived from request headers)Base URL for pairing QR codesSSE_HEARTBEAT_INTERVAL_MS15000SSE heartbeat interval in millisecondsProduction buildBashnpm run build        # outputs static assets to dist/
+```
+
+The dev server proxies `/api` requests to the Express backend. In another
+terminal, start the backend:
+
+```bash
+npm start            # Express on http://localhost:8080
+```
+
+### Production build
+
+```bash
+npm run build        # outputs static assets to dist/
 npm start            # serves dist/ + API on http://localhost:8080
-Project Layoutmangroveguardweb/
-  src/             React application (App.jsx, components, CSS)
-  server.js        Express API + SSE streams + graceful shutdown
+```
+
+### Useful commands
+
+```bash
+npm run lint
+npm test
+```
+
+### Environment variables
+
+| Variable | Default | Description |
+|---|---|---|
+| `PORT` | `8080` | Express server port |
+| `DATA_DIRECTORY` | `<repo>/data` | Directory for the SQLite DB (`mangrove.db`) and scan images |
+| `PUBLIC_BASE_URL` | derived from request headers | Base URL used in pairing QR codes |
+| `SSE_HEARTBEAT_INTERVAL_MS` | `15000` | SSE heartbeat interval in milliseconds |
+
+Request payloads are capped globally at 10 MB by the JSON parser, with
+per-route limits of 5 MB per scan, 25 MB per batch, and 8 MB decoded images.
+
+### Project layout
+
+```text
+mangroveguardweb/
+  src/             React application (pages, components, CSS)
+  server.js        Express API + SSE streams + static files + graceful shutdown
   index.html       Vite entry point
   styles.css       Global styles
-  vite.config.js
+  vite.config.js   Dev server + /api proxy
   eslint.config.js
   routes/
     scans.js       Scan CRUD + SSE stream
@@ -115,9 +168,29 @@ Project Layoutmangroveguardweb/
     logger.js      Structured logger
     subscribers.js SSE subscriber sets + notifiers
   db/
-    migrate.js     SQLite schema init, v1→v2 migration, seeding, JSON import
+    migrate.js     Schema init, v1→v2 migration, seeding, JSON import
   test/            Test suite (node --test)
   data/            SQLite DB + scan-images (created at runtime)
   dist/            Built frontend (production)
   CONTRACT.md      Mobile ⇄ dashboard API contract (source of truth)
-DatabaseSQLite (better-sqlite3) with WAL journal mode. Schema v2 enforces foreignkeys between scans, sessions, and devices, with an 'unknown' sentineldevice for orphaned references. Migration runs automatically on startup.Seed data: ~1,008 scans across 40 tree IDs over 12 months, plus 3 demodevices and 3 sessions (seeded only on empty databases).Legacy JSON scan files can be imported via migrateFromJson().LicenseMIT
+```
+
+## Database
+
+SQLite (`better-sqlite3`) with WAL journal mode. Schema v2 enforces foreign
+keys between scans, sessions, and devices; orphaned references are nulled and
+an `unknown` sentinel device is inserted only when such references exist.
+`initDb` runs on startup, adds missing columns, backfills scan `deviceId`
+from sessions, hashes legacy plaintext pair tokens, and applies the
+v1→v2 migration automatically.
+
+Seed data: `seedDatabase(db)` creates about 1,008 scans (12 months × 84),
+40 tree IDs, 3 devices, and 3 sessions when the scans table is empty. It is
+disabled by default in `server.js` (`//seedDatabase(db)`); uncomment it to
+seed an empty database.
+
+Legacy JSON scan files can be imported with the exported
+`migrateFromJson(db, root, scansFile)` helper in `db/migrate.js` for one-off
+use.
+
+License: MIT
