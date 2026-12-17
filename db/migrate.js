@@ -216,8 +216,8 @@ export function seedDatabase(db) {
 
   const assessments = [
     { value: 'high', weight: 0.15 },
-    { value: 'moderate', weight: 0.7 },
-    { value: 'low', weight: 0.15 },
+    { value: 'moderate', weight: 0.15 },
+    { value: 'low', weight: 0.7 },
   ]
   const now = new Date()
   const treeIdChars = 'abcdefghijklmnopqrstuvwxyz0123456789'
