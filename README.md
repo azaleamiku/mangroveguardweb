@@ -193,4 +193,3 @@ Legacy JSON scan files can be imported with the exported
 `migrateFromJson(db, root, scansFile)` helper in `db/migrate.js` for one-off
 use.
 
-License: MIT
